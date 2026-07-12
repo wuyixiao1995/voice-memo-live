@@ -112,8 +112,12 @@ class AudioThread(QThread):
                 dur = len(audio) / SAMPLE_RATE
                 self.buffer.clear()
                 self.in_speech = False
-                self.status_msg.emit("processing")
-                self.audio_ready.emit(audio, dur, time.time())
+                # 跳过太短的噪音片段（<0.5秒大概率是误触发）
+                if dur >= 0.5:
+                    self.status_msg.emit("processing")
+                    self.audio_ready.emit(audio, dur, time.time())
+                else:
+                    self.status_msg.emit("listening")
 
     def stop(self):
         self.running = False
@@ -135,6 +139,12 @@ class TranscribeThread(QThread):
         self.model = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
 
     def add_task(self, audio, capture_time):
+        # 队列堆积时丢弃旧任务，防止延迟滚雪球
+        if self.task_queue.qsize() > 3:
+            try:
+                self.task_queue.get_nowait()  # 丢最旧的
+            except queue.Empty:
+                pass
         self.task_queue.put((audio, capture_time))
 
     def run(self):
@@ -155,7 +165,15 @@ class TranscribeThread(QThread):
                 if peak > 1.0:
                     x /= peak
 
-                segments, _ = self.model.transcribe(x, language=WHISPER_LANG)
+                segments, _ = self.model.transcribe(
+                    x, language=WHISPER_LANG,
+                    vad_filter=True,
+                    vad_parameters=dict(
+                        threshold=0.5,
+                        min_speech_duration_ms=250,
+                        min_silence_duration_ms=100,
+                    ),
+                )
                 text = " ".join(s.text.strip() for s in segments)
                 text = clean_text(text)
                 if text:
