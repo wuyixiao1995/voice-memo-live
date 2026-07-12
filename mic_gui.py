@@ -341,6 +341,11 @@ class MainWindow(QMainWindow):
             "QScrollBar:vertical { background: #0d0d15; width: 5px; }"
             "QScrollBar::handle:vertical { background: #2a2a3c; border-radius: 2px; min-height: 20px; }"
             "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }")
+        self._make_card_container()
+        out.addWidget(self.scroll, stretch=1)
+
+    def _make_card_container(self):
+        """创建干净的卡片容器，_clear 时直接换容器，避免逐个 delete 阻塞事件循环"""
         self.cards_w = QWidget()
         self.cards_w.setStyleSheet("background: #0d0d15;")
         self.cards = QVBoxLayout(self.cards_w)
@@ -349,7 +354,6 @@ class MainWindow(QMainWindow):
         self.cards.setSpacing(2)
         self.cards.addStretch()
         self.scroll.setWidget(self.cards_w)
-        out.addWidget(self.scroll, stretch=1)
 
     def _setup_model(self):
         self.model_lbl.setText("加载中...")
@@ -407,16 +411,14 @@ class MainWindow(QMainWindow):
             "background: #1a1a2e; border-radius: 8px;")
 
     def _clear(self):
-        # 彻底清空布局（含 stretch），避免残留导致后续识别变慢
-        while self.cards.count():
-            item = self.cards.takeAt(0)
-            w = item.widget()
-            if w:
-                w.deleteLater()
-        self.cards.addStretch()
+        # 换容器：旧容器扔给 Qt 异步删，新容器立即可用
+        # 不再逐个 deleteLater 阻塞事件循环
+        old = self.cards_w
+        self._make_card_container()
+        old.deleteLater()
         self.card_count = 0
         self.last_ts = 0
-        log.info("清空卡片")
+        log.info("清空卡片 (swap container)")
 
     def closeEvent(self, e):
         self.audio.stop()
