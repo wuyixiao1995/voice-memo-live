@@ -407,11 +407,16 @@ class MainWindow(QMainWindow):
             "background: #1a1a2e; border-radius: 8px;")
 
     def _clear(self):
-        while self.cards.count() > 1:
-            w = self.cards.takeAt(0).widget()
+        # 彻底清空布局（含 stretch），避免残留导致后续识别变慢
+        while self.cards.count():
+            item = self.cards.takeAt(0)
+            w = item.widget()
             if w:
                 w.deleteLater()
+        self.cards.addStretch()
         self.card_count = 0
+        self.last_ts = 0
+        log.info("清空卡片")
 
     def closeEvent(self, e):
         self.audio.stop()
