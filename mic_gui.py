@@ -6,17 +6,34 @@ faster-whisper 引擎 | 说完即显 | 单击复制 | 双击编辑
 """
 
 import sys
+import os
 import time
 import queue
+import logging
 import numpy as np
 import sounddevice as sd
 import pyperclip
+from datetime import datetime
 from faster_whisper import WhisperModel
+from opencc import OpenCC
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QVBoxLayout, QHBoxLayout,
     QScrollArea, QWidget, QLabel, QPushButton, QFrame, QTextEdit,
 )
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer, QEvent
+
+# ── 日志 ──
+LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mic_gui.log")
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=[
+        logging.FileHandler(LOG_FILE, encoding="utf-8"),
+        logging.StreamHandler(sys.stdout),
+    ],
+)
+log = logging.getLogger("mic_gui")
+log.info(f"=== mic_gui start {datetime.now()} ===")
 
 # ── 配置 ──
 WHISPER_MODEL = "base"       # base=快准平衡 / small=更准稍慢
@@ -24,9 +41,12 @@ WHISPER_LANG = "zh"
 SAMPLE_RATE = 48000
 WHISPER_RATE = 16000
 SILENCE_THRESHOLD = 0.01
-SILENCE_TRIGGER = 0.3       # 停 0.3s 即触发（比原来 0.7s 快一倍）
+SILENCE_TRIGGER = 0.3       # 停 0.3s 即触发
 SEGMENT_GAP = 5.0
 BLOCK_SIZE = 1024
+
+# ── 简繁转换 ──
+cc = OpenCC("t2s")  # 繁体→简体
 
 # Whisper 幻觉过滤
 HALLUCINATION = [
@@ -36,6 +56,9 @@ HALLUCINATION = [
 ]
 
 def clean_text(text):
+    # 繁体→简体
+    text = cc.convert(text)
+    # 幻觉过滤
     for pat in HALLUCINATION:
         idx = text.lower().find(pat.lower())
         if idx >= 0:
@@ -69,6 +92,7 @@ class AudioThread(QThread):
                 while self.running:
                     QThread.msleep(50)
         except Exception as e:
+            log.error(f"Audio init failed: {e}")
             self.status_msg.emit(f"error:{e}")
 
     def _cb(self, indata, frames, ti, status):
@@ -135,9 +159,10 @@ class TranscribeThread(QThread):
                 text = " ".join(s.text.strip() for s in segments)
                 text = clean_text(text)
                 if text:
+                    log.info(f"识别: {text}")
                     self.result_ready.emit(text, time.time())
-            except Exception:
-                pass
+            except Exception as e:
+                log.error(f"转录失败: {e}")
 
     def stop(self):
         self.running = False
@@ -329,6 +354,7 @@ class MainWindow(QMainWindow):
     def _setup_model(self):
         self.model_lbl.setText("加载中...")
         QApplication.processEvents()
+        log.info(f"加载模型: {WHISPER_MODEL} int8")
         self.transcriber = TranscribeThread()
         self.transcriber.load_model()
         self.transcriber.result_ready.connect(self._on_result)
@@ -336,10 +362,13 @@ class MainWindow(QMainWindow):
         self.model_lbl.setText(f"{WHISPER_MODEL} · int8")
 
         # 预热
+        log.info("预热模型...")
         dummy = np.zeros(16000, dtype=np.float32)
         list(self.transcriber.model.transcribe(dummy, language="zh")[0])
+        log.info("模型就绪")
 
     def _start_audio(self):
+        log.info("启动音频采集")
         self.audio = AudioThread()
         self.audio.audio_ready.connect(lambda a, d: self.transcriber.add_task(a))
         self.audio.status_msg.connect(self._on_status)
