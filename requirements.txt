@@ -2,4 +2,5 @@ whisper-ai
 sounddevice
 numpy
 pyperclip
-xclip
+torch-directml
+PyQt6
