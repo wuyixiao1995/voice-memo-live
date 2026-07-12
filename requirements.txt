@@ -3,3 +3,4 @@ sounddevice
 numpy
 pyperclip
 PyQt6
+opencc-python-reimplemented

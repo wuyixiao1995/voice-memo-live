@@ -1,251 +1,158 @@
-# Whisper 实时语音转文字 — 项目笔记
+# Whisper 实时语音转写 — 项目笔记
 
-> 基于 [dj0le/whisper](https://github.com/dj0le/whisper) 的 Windows 优化版
-> 当前状态：✅ 可用 | 下一步：换 UI、提高实时性
+> 状态：✅ v2.3 | 引擎：faster-whisper | UI：PyQt6 | 平台：Windows
 
 ---
 
 ## 一、当前架构
 
 ```
-麦克风 (48kHz) → sounddevice InputStream
-    → audio_callback → audio_queue
-        → 音量检测 + 静音判断 (1.5s)
-            → numpy resample 48k→16k
-                → Whisper model.transcribe("zh")
-                    → 结果显示 + 剪贴板
+麦克风 (48kHz)
+  → sounddevice InputStream (后台线程)
+    → Energy VAD (能量阈值检测)
+      → 说话中积累音频
+        → 0.3s 静音触发识别
+          → 重采样 48k→16k (numpy)
+            → faster-whisper base int8 CPU 推理 (~0.6s)
+              → OpenCC 繁→简
+                → 幻觉过滤
+                  → UI 卡片展示 + 自动复制
 ```
 
-### 技术栈
+### 延迟分析
 
-| 组件 | 当前方案 | 说明 |
-|------|---------|------|
-| 音频采集 | sounddevice 0.5.5 | PortAudio 后端，Windows 兼容好 |
-| 语音识别 | OpenAI Whisper `small` | 离线本地，中文准确率高 |
-| 框架层 | PyTorch 2.4.1 + DirectML | AMD RX 6600 GPU 加速 (~3.7x) |
-| 重采样 | numpy interp | 48kHz→16kHz，纯 CPU |
-| 剪贴板 | pyperclip 1.11 | Windows 原生支持 |
-| 运行环境 | Python 3.11 | 全局安装，非 venv |
-
-### 当前配置 (`mic-record.py`)
-
-```python
-WHISPER_MODEL = "small"        # tiny/base/small/medium/large-v3
-WHISPER_LANG = "zh"            # 中文识别
-INPUT_SAMPLE_RATE = 48000      # 输入采样率
-WHISPER_SAMPLE_RATE = 16000    # Whisper 要求采样率
-SILENCE_THRESHOLD = 0.01       # 静音阈值（越小越灵敏）
-SILENCE_DURATION = 1.5         # 静音多少秒触发识别
-BUFFER_SIZE = 1024             # 音频缓冲区大小
-```
+| 阶段 | 耗时 | 说明 |
+|------|------|------|
+| 说话 | N 秒 | 用户说多久 |
+| 静音等待 | 0.3s | 说完等 0.3s 触发 |
+| 音频重采样 | <0.01s | numpy，可忽略 |
+| 模型推理 | **0.64s** | faster-whisper base int8 |
+| UI 更新 | <0.01s | Qt 信号/槽 |
+| **说完→显示** | **~0.9s** | |
 
 ---
 
-## 二、当前实时性瓶颈分析
+## 二、技术栈
 
-### 时间线（一句话的处理过程）
-
-```
-用户说话 ──────────────────────────────────────────→ 看到结果
-  │                                                    │
-  ├─ 说话中 (2~10s)                                     │
-  ├─ 静音等待 (1.5s)                                    │
-  ├─ Whisper 推理 (0.5~3s，取决于句子长度和模型大小)      │
-  └─ 总延迟 ≈ 说话时长 + 2~5s
-```
-
-### 瓶颈排序（影响从大到小）
-
-| # | 瓶颈 | 当前耗时 | 影响 |
-|---|------|---------|------|
-| 1 | **Whisper 非流式** | 0.5~3s/次 | 必须等整句说完才推理，不是逐字出 |
-| 2 | **静音等待固定 1.5s** | 1.5s | 可以调小但容易切句不准 |
-| 3 | **模型加载时延** | 启动时 2s | 只影响启动，不影响实时性 |
-| 4 | **Python GIL** | 微小 | sounddevice 回调是 C 层，影响不大 |
-
-### 根本问题
-
-Whisper 是**整句推理**，不是流式解码。它必须拿到完整的音频才能输出文本。官方 OpenAI Whisper 不支持 streaming。要做真正的实时（逐字/逐词出），需要换方案。
+| 组件 | 方案 | 版本 |
+|------|------|------|
+| 推理引擎 | **faster-whisper** (CTranslate2) | 1.2.1 |
+| 模型 | Whisper **base** int8 量化 | ~290MB 磁盘 |
+| 音频采集 | sounddevice (PortAudio) | 0.5.5 |
+| 简繁转换 | OpenCC `t2s` | 0.1.7 |
+| 剪贴板 | pyperclip | 1.11.0 |
+| UI 框架 | PyQt6 | 6.11.0 |
+| Python | 3.11.5 | |
 
 ---
 
-## 三、GPU 加速（✅ 已启用）
+## 三、模型选型实测
 
-| 项目 | 详情 |
-|------|------|
-| GPU | AMD Radeon RX 6600 (4GB VRAM) |
-| 技术 | **DirectML** (torch-directml 0.2.5) |
-| PyTorch | 2.4.1 (DirectML backend) |
-| 状态 | **✅ 已集成，开箱即用** |
+3 秒中文语音，CPU int8，5 次取平均（跳过预热）：
 
-### 实测数据（small 模型，中文）
-
-| 音频长度 | CPU | GPU (DirectML) | 加速比 |
-|---------|-----|---------------|--------|
-| 1s | 3.42s | 0.81s (首次预热后) | **4.2x** |
-| 2s | 3.10s | 0.81s | **3.8x** |
-| 3s | 3.03s | 0.83s | **3.7x** |
-
-> 启动时有 2~3 秒 GPU 预热（编译 shader），之后每次推理稳定在 ~0.8s。
-> 脚本检测不到 DirectML 会自动回退 CPU，无需手动切换。
-
-### 集成方式
-
-```python
-# mic-record.py 已内置
-import torch_directml
-GPU_DEVICE = torch_directml.device()
-model.encoder.to(GPU_DEVICE)
-model.decoder.to(GPU_DEVICE)
-```
-
----
-
-## 四、提高实时性的方案（除 GPU 之外）
-
-### 方案 A：降低静音等待 + 小模型（改动最小）
-
-```python
-SILENCE_DURATION = 0.8    # 从 1.5 降到 0.8
-WHISPER_MODEL = "base"    # 从 small 降到 base（推理快 2-3x）
-SILENCE_THRESHOLD = 0.005 # 降低阈值，更快检测静音
-```
-
-**优点**：改 3 行代码
-**缺点**：改善有限，还是整句出
-
-### 方案 B：faster-whisper（CTranslate2 后端，推理加速 3-4x）
-
-```python
-# 替换 import whisper 为 faster_whisper
-from faster_whisper import WhisperModel
-
-model = WhisperModel("small", device="cpu", compute_type="int8")
-segments, info = model.transcribe(audio, language="zh")
-```
-
-**优点**：推理速度翻倍，支持 int8 量化
-**缺点**：还是非流式，多一个依赖
-
-### 方案 C：whisper.cpp + streaming（真正的实时方案）
-
-```
-麦克风 → WebRTC VAD（语音活动检测）
-    → 活动音频片段（300ms~500ms）
-        → whisper.cpp streaming 模式
-            → 逐 token 出字（~100ms 延迟）
-```
-
-**关键组件**：
-- `whisper.cpp`：C++ 实现的 Whisper，支持 streaming
-- `pywhispercpp`：Python 绑定
-- `webrtcvad`：语音活动检测，比静音阈值准得多
-
-**优点**：真正的实时，延迟可降到 <500ms
-**缺点**：需要编译 whisper.cpp，架构大改
-
-### 方案 D：分段识别 + 逐段输出（折中方案）
-
-```
-麦克风 → VAD 切成 2-3 秒片段
-    → 每段独立推理（可并发）
-        → 结果流式拼接输出
-```
-
-**优点**：不改推理引擎，实现相对简单
-**缺点**：切段边界可能不准确
-
-### 推荐路线
-
-| 阶段 | 方案 | 效果 | 改动量 |
-|------|------|------|--------|
-| 快速优化 | A（调参） | 延迟 -30% | 3 行 |
-| 推理加速 | B（faster-whisper） | 推理 3-4x 快 | 改十几行 |
-| 真正实时 | C（whisper.cpp） | 延迟 <500ms | 大改 |
-
----
-
-## 五、UI 改进方向
-
-### 当前问题
-- 纯控制台，黑底白字，不够直观
-- 历史记录不持久（关了就没）
-- 不能实时看到"正在识别中"的反馈
-
-### 可选 UI 方案
-
-| 方案 | 技术 | 优点 | 缺点 |
-|------|------|------|------|
-| **Tkinter 悬浮窗** | Python 内置 | 无额外依赖，简单 | 界面丑 |
-| **PyQt/PySide 桌面应用** | Qt for Python | 功能强，好看 | 重，打包大 |
-| **Flask + 浏览器** | Web 技术 | UI 灵活，远程可用 | 需要浏览器 |
-| **Textual TUI** | 终端框架 | 终端内但好看 | 学习成本 |
-| **系统托盘 + 通知** | pystray + toast | 不占屏幕 | 交互有限 |
-| **Electron/tauri** | Web 前端 | 最美观 | 太重 |
-
-### 推荐：系统托盘 + 悬浮小窗（轻量实用）
-
-```
-┌─────────────────────────┐
-│  🎤 录音中...     2.3s   │  ← 半透明悬浮窗
-│  "今天我们来学习反手..."  │  ← 实时显示识别结果
-└─────────────────────────┘
-
-系统托盘图标：
-  🔴 录音中（右键菜单：暂停/退出）
-  ⚪ 空闲
-```
-
-**技术选型**：PyQt6 QSystemTrayIcon + 无边框悬浮窗
-**大约代码量**：~200 行 UI
-
----
-
-## 六、模型对比（实测参考）
-
-| 模型 | 大小 | 推理速度 | 中文准确率 | 适合 |
+| 模型 | 磁盘 | 推理速度 | 中文准确率 | 推荐 |
 |------|------|---------|-----------|------|
-| `tiny` | 150MB | 最快 (~0.3s) | 一般 | 实时性优先 |
-| `base` | 290MB | 快 (~0.6s) | 中等 | 快速日常 |
-| `small` | 461MB | 中等 (~1.2s) | **好** ✅ | **当前使用** |
-| `medium` | 3.1GB | 慢 (~3s) | 很好 | 离线高精度 |
-| `large-v3` | 3.1GB | 很慢 (~5s) | 最好 | 专业场景 |
+| **base** | 290MB | **0.64s** ✅ | 好 | ⭐ 当前使用 |
+| tiny | 150MB | ~5.6s | 较差 | ❌ int8 下反而慢 |
+| small | 461MB | ~1.9s | 更好 | 准确率优先时用 |
 
-> 以上推理时间是在 CPU (无 GPU) 下说 5 秒中文的粗略估计
-
----
-
-## 七、TODO 清单
-
-- [ ] **调静音参数** — SILENCE_DURATION 从 1.5 试降到 0.8
-- [ ] **试 base 模型** — 看中文准确率够不够
-- [ ] **VAD 替换静音检测** — webrtcvad 更准
-- [ ] **换 UI** — 系统托盘 + 悬浮窗
-- [ ] **faster-whisper** — 推理加速
-- [ ] **whisper.cpp streaming** — 真正的实时
-- [ ] **自动标点** — 长句自动加逗号句号
-- [ ] **历史保存** — 存为 txt/md，方便回顾
-- [ ] **热键控制** — 不用切窗口，快捷键开关录音
-- [ ] **打包 exe** — PyInstaller 打成独立 exe
+> tiny 在 int8 量化下有性能退化，反而不如 base 快。
+> 切换模型：改 `mic_gui.py` 第 45 行 `WHISPER_MODEL = "base"` → `"small"`
 
 ---
 
-## 八、快速参考
+## 四、已探索方案的演进
 
-```powershell
-# 运行
-cd C:\Users\fox\Desktop\whisper-mic-record
-双击 run.bat
+### v1：whisper-ai + DirectML GPU
 
-# 或命令行
-python mic-record.py
-
-# 查看日志
-notepad mic-record.log
-
-# 切换模型 → 编辑 mic-record.py 第 43 行
-WHISPER_MODEL = "base"  # 改成 tiny/base/small/medium/large-v3
-
-# 切换语言 → 编辑 mic-record.py 第 44 行
-WHISPER_LANG = "en"     # 改成 zh/en/ja/ko 等
 ```
+推理: 0.8s (AMD RX 6600 DirectML)
+问题: DirectML 兼容层开销大，部分算子回退 CPU
+      首次启动需编译 shader (~13s)
+      依赖 torch-directml (版本冲突频繁)
+```
+
+### v2：faster-whisper int8 CPU ← 当前
+
+```
+推理: 0.64s (纯 CPU)
+优势: 比 GPU 方案快 1.2x，无兼容问题
+      模型一次下载永久缓存
+      代码精简（剔除 torch-directml 依赖）
+```
+
+### 🔜 v3 方向：whisper.cpp + Vulkan
+
+```
+预期: 推理 ~0.15s (4x faster)
+      流式逐 token 输出
+      需编译 C++ 项目
+```
+
+---
+
+## 五、已实现功能
+
+| 功能 | 状态 |
+|------|------|
+| 自动连麦 | ✅ 启动即监听 |
+| 语音检测 | ✅ Energy VAD |
+| 实时转写 | ✅ 0.3s 静音 + 0.6s 推理 |
+| 5s 段落续写 | ✅ |
+| 幻觉过滤 | ✅ 字幕by / 未经许可 / URL |
+| 简繁转换 | ✅ OpenCC t2s |
+| GPU 加速 | ✅ DirectML (v1) / 不再需要 (v2 CPU 更快) |
+| 单击复制 | ✅ 点卡片 = 进剪贴板 |
+| 双击编辑 | ✅ 原地修改文本 |
+| 清空 | ✅ 换容器 O(1) 不阻塞 |
+| 日志追踪 | ✅ mic_gui.log |
+
+---
+
+## 六、文件清单
+
+```
+whisper-mic-record/
+├── mic_gui.py        ← 主程序 (GUI)
+├── run.bat           ← 双击启动 (调用 ps1)
+├── run.ps1           ← PowerShell 启动脚本
+├── requirements.txt  ← pip 依赖
+├── mic_gui.log       ← 运行日志 (自动生成)
+├── DEV_NOTES.md      ← 本文件
+└── .gitignore
+```
+
+---
+
+## 七、关键配置
+
+```python
+# mic_gui.py 第 45-50 行
+WHISPER_MODEL = "base"      # base=快 / small=准
+WHISPER_LANG = "zh"
+SILENCE_TRIGGER = 0.3       # 秒，越小越快但可能切句太碎
+SEGMENT_GAP = 5.0           # 秒，超时换新段落
+SILENCE_THRESHOLD = 0.01    # 音量阈值，越小越灵敏
+```
+
+---
+
+## 八、常见问题
+
+| 问题 | 原因 | 解决 |
+|------|------|------|
+| 启动慢 | faster-whisper 下载模型 (~290MB) | 只第一次，之后秒开 |
+| 繁体字 | Whisper 训练数据偏繁体 | OpenCC 自动转简体 ✓ |
+| 识别慢 | 可能模型编译未完成 | 启动时已预热，首次推理稍慢 |
+| 清空后变慢 | deleteLater 阻塞事件队列 | v2.3 已修复 (换容器) |
+| 中文乱码 (BAT) | cmd 编码问题 | 用 run.bat → 自动调 PS1 ✓ |
+
+---
+
+## 九、TODO
+
+- [ ] whisper.cpp Vulkan：推理加速到 ~0.15s
+- [ ] WebRTC VAD：替换能量检测，抗噪更好
+- [ ] 系统托盘 + 全局热键
+- [ ] 历史记录持久化 (SQLite/JSON)
+- [ ] 打包 exe (PyInstaller)
