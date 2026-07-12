@@ -1,6 +1,5 @@
-whisper-ai
+faster-whisper
 sounddevice
 numpy
 pyperclip
-torch-directml
 PyQt6
