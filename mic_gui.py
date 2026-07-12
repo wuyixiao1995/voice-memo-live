@@ -70,7 +70,7 @@ def clean_text(text):
 # 音频采集
 # ═══════════════════════════════════════════════════
 class AudioThread(QThread):
-    audio_ready = pyqtSignal(np.ndarray, float)
+    audio_ready = pyqtSignal(np.ndarray, float, float)  # audio, duration, capture_time
     status_msg = pyqtSignal(str)
 
     def __init__(self):
@@ -113,7 +113,7 @@ class AudioThread(QThread):
                 self.buffer.clear()
                 self.in_speech = False
                 self.status_msg.emit("processing")
-                self.audio_ready.emit(audio, dur)
+                self.audio_ready.emit(audio, dur, time.time())
 
     def stop(self):
         self.running = False
@@ -123,7 +123,7 @@ class AudioThread(QThread):
 # 推理引擎：faster-whisper base int8 (~0.5s)
 # ═══════════════════════════════════════════════════
 class TranscribeThread(QThread):
-    result_ready = pyqtSignal(str, float)
+    result_ready = pyqtSignal(str, float, float)  # text, timestamp, latency
 
     def __init__(self):
         super().__init__()
@@ -134,13 +134,13 @@ class TranscribeThread(QThread):
     def load_model(self):
         self.model = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
 
-    def add_task(self, audio):
-        self.task_queue.put(audio)
+    def add_task(self, audio, capture_time):
+        self.task_queue.put((audio, capture_time))
 
     def run(self):
         while self.running:
             try:
-                audio = self.task_queue.get(timeout=0.2)
+                audio, cap_time = self.task_queue.get(timeout=0.2)
             except queue.Empty:
                 continue
             try:
@@ -159,8 +159,9 @@ class TranscribeThread(QThread):
                 text = " ".join(s.text.strip() for s in segments)
                 text = clean_text(text)
                 if text:
-                    log.info(f"识别: {text}")
-                    self.result_ready.emit(text, time.time())
+                    latency = time.time() - cap_time
+                    log.info(f"识别: {text} (延迟{latency:.1f}s)")
+                    self.result_ready.emit(text, time.time(), latency)
             except Exception as e:
                 log.error(f"转录失败: {e}")
 
@@ -172,9 +173,10 @@ class TranscribeThread(QThread):
 # 卡片：单击复制 / 双击编辑
 # ═══════════════════════════════════════════════════
 class Card(QFrame):
-    def __init__(self, text, index):
+    def __init__(self, text, index, latency=0):
         super().__init__()
         self.text = text
+        self.latency = latency
         self._editing = False
         self.setObjectName("card")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -197,13 +199,24 @@ class Card(QFrame):
         row.addWidget(idx)
         row.addSpacing(6)
 
+        # 文字 + 延迟
+        self._text_col = QVBoxLayout()
+        self._text_col.setContentsMargins(0, 0, 0, 0)
+        self._text_col.setSpacing(1)
+
         self.text_widget = QLabel(text)
         self.text_widget.setWordWrap(True)
         self.text_widget.setStyleSheet(
             "color: #cdd6f4; font-size: 13px; padding: 1px 0;"
             "background: transparent; border: none;"
         )
-        row.addWidget(self.text_widget, stretch=1)
+        self._text_col.addWidget(self.text_widget)
+
+        self.latency_lbl = QLabel(f"{latency:.1f}s" if latency > 0 else "")
+        self.latency_lbl.setStyleSheet("color: #585b70; font-size: 9px;")
+        self._text_col.addWidget(self.latency_lbl)
+
+        row.addLayout(self._text_col, stretch=1)
 
         self.hint = QLabel("")
         self.hint.setFixedWidth(28)
@@ -244,13 +257,10 @@ class Card(QFrame):
         edit.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         edit.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
-        layout = self.layout()
-        # layout: bar(0) | space(1) | idx(2) | space(3) | text(4) | hint(5)
-        old = layout.itemAt(4).widget()
-        layout.replaceWidget(old, edit)
-        old.hide()
+        # 替换 text_widget 为 edit
+        self._text_col.replaceWidget(self.text_widget, edit)
+        self.text_widget.hide()
         self._edit = edit
-        self._old = old
 
         edit.document().documentLayout().documentSizeChanged.connect(
             lambda: edit.setFixedHeight(int(edit.document().size().height()) + 6))
@@ -269,10 +279,10 @@ class Card(QFrame):
         txt = self._edit.toPlainText().strip()
         if txt:
             self.text = txt
-            self._old.setText(txt)
-        self.layout().replaceWidget(self._edit, self._old)
+            self.text_widget.setText(txt)
+        self._text_col.replaceWidget(self._edit, self.text_widget)
         self._edit.deleteLater()
-        self._old.show()
+        self.text_widget.show()
         self._editing = False
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.hint.setText("")
@@ -285,7 +295,7 @@ class Card(QFrame):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Whisper 实时转写")
+        self.setWindowTitle("实时转写")
         self.setMinimumSize(460, 500)
         self.resize(480, 600)
         self.card_count = 0
@@ -304,7 +314,7 @@ class MainWindow(QMainWindow):
 
         # 顶栏
         top = QHBoxLayout(); top.setContentsMargins(4, 2, 4, 2)
-        t = QLabel("Whisper")
+        t = QLabel("实时转写")
         t.setStyleSheet("color: #cdd6f4; font-size: 15px; font-weight: bold;")
         top.addWidget(t)
 
@@ -341,11 +351,6 @@ class MainWindow(QMainWindow):
             "QScrollBar:vertical { background: #0d0d15; width: 5px; }"
             "QScrollBar::handle:vertical { background: #2a2a3c; border-radius: 2px; min-height: 20px; }"
             "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }")
-        self._make_card_container()
-        out.addWidget(self.scroll, stretch=1)
-
-    def _make_card_container(self):
-        """创建干净的卡片容器，_clear 时直接换容器，避免逐个 delete 阻塞事件循环"""
         self.cards_w = QWidget()
         self.cards_w.setStyleSheet("background: #0d0d15;")
         self.cards = QVBoxLayout(self.cards_w)
@@ -354,6 +359,7 @@ class MainWindow(QMainWindow):
         self.cards.setSpacing(2)
         self.cards.addStretch()
         self.scroll.setWidget(self.cards_w)
+        out.addWidget(self.scroll, stretch=1)
 
     def _setup_model(self):
         self.model_lbl.setText("加载中...")
@@ -374,7 +380,7 @@ class MainWindow(QMainWindow):
     def _start_audio(self):
         log.info("启动音频采集")
         self.audio = AudioThread()
-        self.audio.audio_ready.connect(lambda a, d: self.transcriber.add_task(a))
+        self.audio.audio_ready.connect(lambda a, d, ct: self.transcriber.add_task(a, ct))
         self.audio.status_msg.connect(self._on_status)
         self.audio.start()
 
@@ -391,7 +397,7 @@ class MainWindow(QMainWindow):
                 f"color: {clr}; font-size: 11px; padding: 1px 8px;"
                 "background: #1a1a2e; border-radius: 8px;")
 
-    def _on_result(self, text, ts):
+    def _on_result(self, text, ts, latency):
         gap = ts - self.last_ts
         if gap < SEGMENT_GAP and self.card_count > 0:
             item = self.cards.itemAt(self.card_count - 1)
@@ -399,9 +405,10 @@ class MainWindow(QMainWindow):
                 card = item.widget()
                 card.text = card.text + " " + text
                 card.text_widget.setText(card.text)
+                card.latency_lbl.setText(f"{latency:.1f}s")
         else:
             self.card_count += 1
-            card = Card(text, self.card_count)
+            card = Card(text, self.card_count, latency)
             self.cards.insertWidget(self.cards.count() - 1, card)
 
         self.last_ts = ts
@@ -411,14 +418,16 @@ class MainWindow(QMainWindow):
             "background: #1a1a2e; border-radius: 8px;")
 
     def _clear(self):
-        # 换容器：旧容器扔给 Qt 异步删，新容器立即可用
-        # 不再逐个 deleteLater 阻塞事件循环
-        old = self.cards_w
-        self._make_card_container()
-        old.deleteLater()
+        # 纯 UI 操作：只删卡片，不动容器、不动线程
+        n = self.cards.count()
+        for i in range(n - 1, -1, -1):
+            item = self.cards.itemAt(i)
+            if item and item.widget():
+                item.widget().deleteLater()
         self.card_count = 0
         self.last_ts = 0
-        log.info("清空卡片 (swap container)")
+        self.cards.addStretch()
+        log.info("清空卡片")
 
     def closeEvent(self, e):
         self.audio.stop()

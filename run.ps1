@@ -2,8 +2,8 @@ $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
 Write-Host "========================================" -ForegroundColor Cyan
-Write-Host "  Whisper Live Transcription" -ForegroundColor White
-Write-Host "  Model: base int8 | Log: mic_gui.log" -ForegroundColor DarkGray
+Write-Host "  Real-time Transcription" -ForegroundColor White
+Write-Host "  Log: mic_gui.log" -ForegroundColor DarkGray
 Write-Host "========================================" -ForegroundColor Cyan
 Write-Host ""
 
