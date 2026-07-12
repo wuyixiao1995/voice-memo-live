@@ -265,7 +265,9 @@ class Card(QFrame):
         edit.document().documentLayout().documentSizeChanged.connect(
             lambda: edit.setFixedHeight(int(edit.document().size().height()) + 6))
         edit.setFocus()
-        edit.moveCursor(edit.textCursor().End)
+        cur = edit.textCursor()
+        cur.movePosition(cur.MoveOperation.End)
+        edit.setTextCursor(cur)
         edit.installEventFilter(self)
 
     def eventFilter(self, obj, e):
@@ -418,15 +420,14 @@ class MainWindow(QMainWindow):
             "background: #1a1a2e; border-radius: 8px;")
 
     def _clear(self):
-        # 纯 UI 操作：只删卡片，不动容器、不动线程
-        n = self.cards.count()
-        for i in range(n - 1, -1, -1):
+        # 只删卡片 widget，stretch 不动，对齐重置
+        for i in range(self.cards.count() - 1, -1, -1):
             item = self.cards.itemAt(i)
             if item and item.widget():
                 item.widget().deleteLater()
         self.card_count = 0
         self.last_ts = 0
-        self.cards.addStretch()
+        self.cards.setAlignment(Qt.AlignmentFlag.AlignTop)
         log.info("清空卡片")
 
     def closeEvent(self, e):
