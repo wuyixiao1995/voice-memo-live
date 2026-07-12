@@ -37,7 +37,7 @@
 | 组件 | 方案 | 版本 |
 |------|------|------|
 | 推理引擎 | **faster-whisper** (CTranslate2) | 1.2.1 |
-| 模型 | Whisper **base** int8 量化 | ~290MB 磁盘 |
+| 模型 | Whisper **small** int8 量化 | ~461MB 磁盘 |
 | 音频采集 | sounddevice (PortAudio) | 0.5.5 |
 | 简繁转换 | OpenCC `t2s` | 0.1.7 |
 | 剪贴板 | pyperclip | 1.11.0 |
@@ -52,9 +52,8 @@
 
 | 模型 | 磁盘 | 推理速度 | 中文准确率 | 推荐 |
 |------|------|---------|-----------|------|
-| **base** | 290MB | **0.64s** ✅ | 好 | ⭐ 当前使用 |
-| tiny | 150MB | ~5.6s | 较差 | ❌ int8 下反而慢 |
-| small | 461MB | ~1.9s | 更好 | 准确率优先时用 |
+| **small** | 461MB | 1.9s | **很好** ✅ | ⭐ 当前使用 |
+| base | 290MB | **0.64s** | 好 | 速度优先时用 |
 
 > tiny 在 int8 量化下有性能退化，反而不如 base 快。
 > 切换模型：改 `mic_gui.py` 第 45 行 `WHISPER_MODEL = "base"` → `"small"`

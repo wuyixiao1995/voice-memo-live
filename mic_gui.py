@@ -36,7 +36,7 @@ log = logging.getLogger("mic_gui")
 log.info(f"=== mic_gui start {datetime.now()} ===")
 
 # ── 配置 ──
-WHISPER_MODEL = "base"       # base=快准平衡 / small=更准稍慢
+WHISPER_MODEL = "small"      # small=中文更准 / base=更快但精度差
 WHISPER_LANG = "zh"
 SAMPLE_RATE = 48000
 WHISPER_RATE = 16000
@@ -358,7 +358,7 @@ class MainWindow(QMainWindow):
     def _setup_model(self):
         self.model_lbl.setText("加载中...")
         QApplication.processEvents()
-        log.info(f"加载模型: {WHISPER_MODEL} int8")
+        log.info(f"加载模型: {WHISPER_MODEL} int8 (中文优化)")
         self.transcriber = TranscribeThread()
         self.transcriber.load_model()
         self.transcriber.result_ready.connect(self._on_result)
