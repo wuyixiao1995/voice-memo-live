@@ -148,6 +148,82 @@ SILENCE_THRESHOLD = 0.01    # 音量阈值，越小越灵敏
 
 ---
 
+---
+status: ✅ v3.1 | engine: faster-whisper | UI: PyQt6 | platform: Windows
+
+---
+
+## 十、性能优化要点 (v3.1)
+
+### faster-whisper 推理优化 (精度无损)
+
+| 参数 | 默认值 | 优化值 | 原理 | 提速 |
+|------|--------|--------|------|------|
+| `beam_size` | 5 | **1** | 短句口语无需 beam search，贪婪解码精度已足够 | ~30% |
+| `best_of` | 5 | **1** | 不生成多候选，减少重复计算 | ~10% |
+| `condition_on_previous_text` | True | **False** | 独立语句段无上下文依赖，禁用可避免误导 | ~5% |
+| `no_speech_threshold` | 0.6 | **0.6** | VAD 已预筛选，此层做二次安全校验 | 质量保护 |
+| `compression_ratio_threshold` | 2.4 | **2.4** | 过滤重复/乱码输出，比后处理更早拦截 | 减少无效 |
+| `cpu_threads` | 自动 | **4** | 显式控制避免过度竞争，int8 模型 4 核最优 | 稳定 |
+| `num_workers` | 1 | **1** | 单 worker 避免编码/解码线程切换开销 | 稳定 |
+
+> **关键结论**: beam_size=1 是最大的性能收益来源。Whisper 默认 beam_size=5 是为长语音设计的，
+> 对于 0.5-30 秒的口语片段，贪婪搜索 (beam=1) 的 WER 与 beam=5 几乎无差异。
+
+### GPU 资源管理
+
+- `QGraphicsOpacityEffect` 在动画完成后必须 `setGraphicsEffect(None)` 释放 GPU 纹理
+- 大量卡片（>50 张）时建议考虑虚拟滚动
+
+### 音频设备断线恢复
+
+- sounddevice InputStream 在设备拔出/驱动重置时会抛异常
+- 策略：捕获异常 → 等待 2 秒 → 重试，最多 5 次
+- Windows 上尤其常见（蓝牙耳机断开、USB 麦克风插拔）
+
+### 线程安全关闭
+
+- `QThread.wait(timeout)` 优于 `QThread.msleep(N)`
+- 超时后用 `QThread.terminate()` 兜底
+- 关闭顺序：先停采集（防止新数据进入）→ 再停推理（处理完队列）
+
+---
+
+## 十一、PyQt6 UI 最佳实践
+
+### 深色主题配色系统
+
+```
+背景层级: BG_DEEP < BG_BASE < BG_SURFACE < BG_HOVER < BG_ACTIVE
+文字层级: TEXT_PRIMARY (主) > TEXT_SECONDARY (次) > TEXT_MUTED (弱)
+边框层级: BORDER (默认) → BORDER_HOVER (悬停) → BORDER_ACCENT (强调)
+```
+
+- 使用 Catppuccin Mocha 调色板作为基础
+- 背景用层级表达深度（不是纯黑）
+- 功能色（成功/警告/信息/错误）语义化命名
+
+### 动画与性能平衡
+
+- 淡入动画 300ms + OutCubic 缓动，视觉流畅不拖沓
+- 动画完成后释放 QGraphicsOpacityEffect 防止 GPU 泄漏
+- 避免 CSS transitions（PyQt 不支持），用 QPropertyAnimation
+- `QTimer.singleShot(50, scroll)` 延迟一帧执行滚动，避免布局抖动
+
+### 状态指示器设计
+
+- 彩色圆点 + 文字 + 彩色边框容器 = 三通道信息传递
+- 颜色语义映射：绿=正常、黄=活跃、蓝=处理中、红=错误
+- 重连状态单独处理，显示重试次数
+
+### 卡片组件设计模式
+
+- 悬停显示操作按钮 → 保持界面干净
+- 删除用 `removeWidget + deleteLater` → 避免布局残留
+- 编辑模式用 `QTextEdit` 替换 `QLabel` → 就地编辑体验
+
+---
+
 ## 九、TODO
 
 - [ ] whisper.cpp Vulkan：推理加速到 ~0.15s
