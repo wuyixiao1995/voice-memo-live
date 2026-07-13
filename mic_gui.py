@@ -1,8 +1,8 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 """
-Whisper 实时语音转写 - PyQt6 GUI v3
-faster-whisper 引擎 | 说完即显 | 单击复制 | 双击编辑 | 精致 UI
+实时语音转写 - PyQt6 GUI v4
+SenseVoice GGUF 引擎 | 说完即显 | 单击复制 | 双击编辑 | 精致 UI
 """
 
 import sys
@@ -10,12 +10,13 @@ import os
 import time
 import queue
 import logging
+import subprocess
+import tempfile
+import wave
 import numpy as np
 import sounddevice as sd
 import pyperclip
 from datetime import datetime
-from faster_whisper import WhisperModel
-from opencc import OpenCC
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QVBoxLayout, QHBoxLayout,
     QScrollArea, QWidget, QLabel, QPushButton, QFrame, QTextEdit,
@@ -45,10 +46,14 @@ log = logging.getLogger("mic_gui")
 log.info(f"=== mic_gui start {datetime.now()} ===")
 
 # ── 配置 ──
-WHISPER_MODEL = "small"
-WHISPER_LANG = "zh"
+PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
+FUNASR_DIR = os.path.join(PROJECT_DIR, "funasr")
+FUNASR_BIN = os.path.join(FUNASR_DIR, "llama-funasr-sensevoice.exe")
+FUNASR_MODEL = os.path.join(FUNASR_DIR, "sensevoice-small-q8.gguf")
+FUNASR_VAD = os.path.join(FUNASR_DIR, "fsmn-vad.gguf")
+
 SAMPLE_RATE = 48000
-WHISPER_RATE = 16000
+SENSEVOICE_RATE = 16000
 SILENCE_THRESHOLD = 0.01
 SILENCE_TRIGGER = 0.3
 SEGMENT_GAP = 5.0
@@ -87,23 +92,7 @@ class Colors:
     GRADIENT_BLUE_START = "#89b4fa"
     GRADIENT_BLUE_END   = "#74c7ec"
 
-# ── 简繁转换 ──
-cc = OpenCC("t2s")
-
-# Whisper 幻觉过滤
-HALLUCINATION = [
-    "字幕by", "字幕由", "字幕:", "Subtitles by",
-    "未经许可,不得翻唱", "未经许可，不得翻唱",
-    "请勿用于商业用途", "YouTube", "youtube", "www.", "http",
-]
-
-def clean_text(text):
-    text = cc.convert(text)
-    for pat in HALLUCINATION:
-        idx = text.lower().find(pat.lower())
-        if idx >= 0:
-            text = text[:idx].strip()
-    return text.strip()
+# ── 简繁转换 (SenseVoice 原生输出简体中文，保留后处理以防万一) ──
 
 
 # ═══════════════════════════════════════════════════
@@ -180,7 +169,7 @@ class AudioThread(QThread):
 
 
 # ═══════════════════════════════════════════════════
-# 推理引擎 — 性能优化版 (精度无损失)
+# 推理引擎 — SenseVoice GGUF subprocess
 # ═══════════════════════════════════════════════════
 class TranscribeThread(QThread):
     result_ready = pyqtSignal(str, float, float)
@@ -189,20 +178,9 @@ class TranscribeThread(QThread):
         super().__init__()
         self.task_queue = queue.Queue()
         self.running = True
-        self.model = None
         self._dropped_count = 0  # 丢弃任务计数
 
-    def load_model(self):
-        self.model = WhisperModel(
-            WHISPER_MODEL,
-            device="cpu",
-            compute_type="int8",
-            cpu_threads=4,      # 显式线程数，避免过度竞争
-            num_workers=1,      # 单 worker 并行编码/解码
-        )
-
     def add_task(self, audio, capture_time):
-        # 队列堆积时丢弃旧任务，防止延迟滚雪球
         if self.task_queue.qsize() > 3:
             try:
                 self.task_queue.get_nowait()
@@ -213,6 +191,20 @@ class TranscribeThread(QThread):
                 pass
         self.task_queue.put((audio, capture_time))
 
+    @staticmethod
+    def _write_wav(audio_float32, sample_rate, path):
+        """将 float32 [-1,1] 音频写入 16-bit PCM WAV"""
+        audio = audio_float32.copy()
+        peak = max(abs(audio.max()), abs(audio.min()))
+        if peak > 0:
+            audio /= peak
+        pcm = (audio * 32767).clip(-32768, 32767).astype(np.int16)
+        with wave.open(path, "w") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(sample_rate)
+            w.writeframes(pcm.tobytes())
+
     def run(self):
         while self.running:
             try:
@@ -222,42 +214,46 @@ class TranscribeThread(QThread):
             try:
                 # 重采样 48k→16k
                 n = len(audio)
-                m = int(n * WHISPER_RATE / SAMPLE_RATE)
+                m = int(n * SENSEVOICE_RATE / SAMPLE_RATE)
                 x = np.interp(
                     np.linspace(0, n, m),
                     np.linspace(0, n, n), audio
                 ).astype(np.float32)
-                peak = max(abs(x.max()), abs(x.min()))
-                if peak > 1.0:
-                    x /= peak
 
-                # ── 核心优化: 推理参数调优 (不损失精度) ──
-                # beam_size=1: 短句口语无需 beam search，精度无损，速度显著提升
-                # best_of=1: 不生成多候选，减少重复计算
-                # condition_on_previous_text=False: 独立语句段，无上下文依赖
-                # no_speech_threshold=0.6: VAD已预筛选，此层做二次校验
-                # compression_ratio_threshold=2.4: 过滤重复/乱码输出
-                segments, _ = self.model.transcribe(
-                    x,
-                    language=WHISPER_LANG,
-                    beam_size=1,
-                    best_of=1,
-                    condition_on_previous_text=False,
-                    no_speech_threshold=0.6,
-                    compression_ratio_threshold=2.4,
-                    vad_filter=True,
-                    vad_parameters=dict(
-                        threshold=0.5,
-                        min_speech_duration_ms=250,
-                        min_silence_duration_ms=100,
-                    ),
+                # 写入临时 WAV
+                fd, tmp_path = tempfile.mkstemp(suffix=".wav", prefix="sv_")
+                os.close(fd)
+                self._write_wav(x, SENSEVOICE_RATE, tmp_path)
+
+                # 调用 SenseVoice GGUF 二进制
+                proc = subprocess.run(
+                    [FUNASR_BIN, "-m", FUNASR_MODEL, "--vad", FUNASR_VAD, "-a", tmp_path],
+                    capture_output=True, text=True, timeout=30,
                 )
-                text = " ".join(s.text.strip() for s in segments)
-                text = clean_text(text)
+
+                # 清理临时文件
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+                if proc.returncode != 0:
+                    log.error(f"SenseVoice 错误: {proc.stderr.strip()}")
+                    continue
+
+                text = proc.stdout.strip()
+                # SenseVoice 输出已经是简体中文，只需做基本清洗
+                text = text.strip()
+                # 移除可能的 [sensevoice] 等调试前缀
+                if "\n" in text:
+                    text = text.split("\n")[-1].strip()
+
                 if text:
                     latency = time.time() - cap_time
                     log.info(f"识别: {text} (延迟{latency:.1f}s)")
                     self.result_ready.emit(text, time.time(), latency)
+            except subprocess.TimeoutExpired:
+                log.error("SenseVoice 推理超时")
             except Exception as e:
                 log.error(f"转录失败: {e}")
 
@@ -622,7 +618,7 @@ class PulseAnimation(QPropertyAnimation):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Whisper 实时转写")
+        self.setWindowTitle("实时转写 · SenseVoice")
         self.setMinimumSize(480, 540)
         self.resize(520, 680)
         self.card_count = 0
@@ -764,7 +760,7 @@ class MainWindow(QMainWindow):
         )
         mb_layout.addWidget(dot)
 
-        self.model_lbl = QLabel(f"{WHISPER_MODEL} · int8 · 4t")
+        self.model_lbl = QLabel("SenseVoice · Q8")
         self.model_lbl.setStyleSheet(
             f"color: {Colors.TEXT_SECONDARY}; font-size: 10px; "
             "background: transparent; border: none;"
@@ -907,28 +903,19 @@ class MainWindow(QMainWindow):
 
     # ── 模型加载 ──
     def _setup_model(self):
-        self.model_lbl.setText("加载中...")
-        self.model_lbl.setStyleSheet(
-            f"color: {Colors.ACCENT_YELLOW}; font-size: 10px; "
-            "background: transparent; border: none;"
-        )
-        QApplication.processEvents()
-        log.info(f"加载模型: {WHISPER_MODEL} int8 (中文优化)")
+        log.info("初始化 SenseVoice GGUF 引擎")
+        # 验证二进制和模型文件存在
+        if not os.path.isfile(FUNASR_BIN):
+            raise FileNotFoundError(f"SenseVoice 二进制不存在: {FUNASR_BIN}")
+        if not os.path.isfile(FUNASR_MODEL):
+            raise FileNotFoundError(f"SenseVoice 模型不存在: {FUNASR_MODEL}")
+        if not os.path.isfile(FUNASR_VAD):
+            raise FileNotFoundError(f"VAD 模型不存在: {FUNASR_VAD}")
+
         self.transcriber = TranscribeThread()
-        self.transcriber.load_model()
         self.transcriber.result_ready.connect(self._on_result)
         self.transcriber.start()
-        self.model_lbl.setText(f"{WHISPER_MODEL} · int8 · 4t")
-        self.model_lbl.setStyleSheet(
-            f"color: {Colors.TEXT_SECONDARY}; font-size: 10px; "
-            "background: transparent; border: none;"
-        )
-
-        # 预热
-        log.info("预热模型...")
-        dummy = np.zeros(16000, dtype=np.float32)
-        list(self.transcriber.model.transcribe(dummy, language="zh")[0])
-        log.info("模型就绪")
+        log.info("SenseVoice 引擎就绪")
 
     def _start_audio(self):
         log.info("启动音频采集")

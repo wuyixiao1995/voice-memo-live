@@ -2,3 +2,8 @@ __pycache__/
 *.log
 *.pyc
 venv/
+funasr/*.exe
+funasr/*.zip
+funasr/*.gguf
+funasr/test_*.wav
+

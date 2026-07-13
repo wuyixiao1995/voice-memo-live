@@ -34,15 +34,15 @@
 
 ## 二、技术栈
 
-| 组件 | 方案 | 版本 |
-|------|------|------|
-| 推理引擎 | **faster-whisper** (CTranslate2) | 1.2.1 |
-| 模型 | Whisper **small** int8 量化 | ~461MB 磁盘 |
-| 音频采集 | sounddevice (PortAudio) | 0.5.5 |
-| 简繁转换 | OpenCC `t2s` | 0.1.7 |
-| 剪贴板 | pyperclip | 1.11.0 |
-| UI 框架 | PyQt6 | 6.11.0 |
-| Python | 3.11.5 | |
+| 组件     | 方案                               | 版本        |
+| ------ | -------------------------------- | --------- |
+| 推理引擎   | **faster-whisper** (CTranslate2) | 1.2.1     |
+| 模型     | Whisper **small** int8 量化        | ~461MB 磁盘 |
+| 音频采集   | sounddevice (PortAudio)          | 0.5.5     |
+| 简繁转换   | OpenCC `t2s`                     | 0.1.7     |
+| 剪贴板    | pyperclip                        | 1.11.0    |
+| UI 框架  | PyQt6                            | 6.11.0    |
+| Python | 3.11.5                           |           |
 
 ---
 
