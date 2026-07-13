@@ -230,8 +230,8 @@ class TranscribeThread(QThread):
                 # 调用 SenseVoice GGUF 二进制 (cwd=funasr 目录, 用相对路径避开中文路径不兼容)
                 proc = subprocess.run(
                     [FUNASR_BIN, "-m", FUNASR_MODEL_NAME, "--vad", FUNASR_VAD_NAME, "-a", tmp_name],
-                    capture_output=True, text=True, timeout=30,
-                    cwd=FUNASR_DIR,
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    timeout=30, cwd=FUNASR_DIR,
                 )
 
                 # 清理临时文件
@@ -241,10 +241,11 @@ class TranscribeThread(QThread):
                     pass
 
                 if proc.returncode != 0:
-                    log.error(f"SenseVoice 错误: {proc.stderr.strip()}")
+                    err = proc.stderr.strip() if proc.stderr else "未知错误"
+                    log.error(f"SenseVoice 错误: {err}")
                     continue
 
-                text = proc.stdout.strip()
+                text = (proc.stdout or "").strip()
                 # SenseVoice 输出已经是简体中文，只需做基本清洗
                 text = text.strip()
                 # 移除可能的 [sensevoice] 等调试前缀
