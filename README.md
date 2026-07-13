@@ -83,7 +83,7 @@ python mic_gui.py
 ## 项目结构
 
 ```
-whisper-mic-record/
+voice-memo-live/
 ├── mic_gui.py          # 主程序 (AudioThread + TranscribeThread + Card + MainWindow)
 ├── funasr/             # SenseVoice 二进制 + 模型 (需手动下载)
 │   ├── llama-funasr-sensevoice.exe

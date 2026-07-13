@@ -111,7 +111,7 @@
 ## 六、文件清单
 
 ```
-whisper-mic-record/
+voice-memo-live/
 ├── mic_gui.py        ← 主程序 (GUI)
 ├── run.bat           ← 双击启动 (调用 ps1)
 ├── run.ps1           ← PowerShell 启动脚本
