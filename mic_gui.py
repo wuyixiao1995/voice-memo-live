@@ -49,8 +49,9 @@ log.info(f"=== mic_gui start {datetime.now()} ===")
 PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 FUNASR_DIR = os.path.join(PROJECT_DIR, "funasr")
 FUNASR_BIN = os.path.join(FUNASR_DIR, "llama-funasr-sensevoice.exe")
-FUNASR_MODEL = os.path.join(FUNASR_DIR, "sensevoice-small-q8.gguf")
-FUNASR_VAD = os.path.join(FUNASR_DIR, "fsmn-vad.gguf")
+# 模型文件名（不含路径，subprocess 以 FUNASR_DIR 为 cwd）
+FUNASR_MODEL_NAME = "sensevoice-small-q8.gguf"
+FUNASR_VAD_NAME = "fsmn-vad.gguf"
 
 SAMPLE_RATE = 48000
 SENSEVOICE_RATE = 16000
@@ -220,15 +221,17 @@ class TranscribeThread(QThread):
                     np.linspace(0, n, n), audio
                 ).astype(np.float32)
 
-                # 写入临时 WAV
-                fd, tmp_path = tempfile.mkstemp(suffix=".wav", prefix="sv_")
+                # 写入临时 WAV (放在 funasr 目录避免中文路径问题)
+                fd, tmp_path = tempfile.mkstemp(suffix=".wav", prefix="sv_", dir=FUNASR_DIR)
                 os.close(fd)
                 self._write_wav(x, SENSEVOICE_RATE, tmp_path)
+                tmp_name = os.path.basename(tmp_path)
 
-                # 调用 SenseVoice GGUF 二进制
+                # 调用 SenseVoice GGUF 二进制 (cwd=funasr 目录, 用相对路径避开中文路径不兼容)
                 proc = subprocess.run(
-                    [FUNASR_BIN, "-m", FUNASR_MODEL, "--vad", FUNASR_VAD, "-a", tmp_path],
+                    [FUNASR_BIN, "-m", FUNASR_MODEL_NAME, "--vad", FUNASR_VAD_NAME, "-a", tmp_name],
                     capture_output=True, text=True, timeout=30,
+                    cwd=FUNASR_DIR,
                 )
 
                 # 清理临时文件
@@ -907,10 +910,12 @@ class MainWindow(QMainWindow):
         # 验证二进制和模型文件存在
         if not os.path.isfile(FUNASR_BIN):
             raise FileNotFoundError(f"SenseVoice 二进制不存在: {FUNASR_BIN}")
-        if not os.path.isfile(FUNASR_MODEL):
-            raise FileNotFoundError(f"SenseVoice 模型不存在: {FUNASR_MODEL}")
-        if not os.path.isfile(FUNASR_VAD):
-            raise FileNotFoundError(f"VAD 模型不存在: {FUNASR_VAD}")
+        model_path = os.path.join(FUNASR_DIR, FUNASR_MODEL_NAME)
+        vad_path = os.path.join(FUNASR_DIR, FUNASR_VAD_NAME)
+        if not os.path.isfile(model_path):
+            raise FileNotFoundError(f"SenseVoice 模型不存在: {model_path}")
+        if not os.path.isfile(vad_path):
+            raise FileNotFoundError(f"VAD 模型不存在: {vad_path}")
 
         self.transcriber = TranscribeThread()
         self.transcriber.result_ready.connect(self._on_result)
