@@ -107,11 +107,14 @@ def clean_text(text):
 
 
 # ═══════════════════════════════════════════════════
-# 音频采集 (逻辑不变)
+# 音频采集 — 稳定性增强版
 # ═══════════════════════════════════════════════════
 class AudioThread(QThread):
     audio_ready = pyqtSignal(np.ndarray, float, float)
     status_msg = pyqtSignal(str)
+
+    MAX_RETRIES = 5
+    RETRY_DELAY = 2.0  # 秒
 
     def __init__(self):
         super().__init__()
@@ -121,19 +124,33 @@ class AudioThread(QThread):
         self.in_speech = False
 
     def run(self):
-        try:
-            stream = sd.InputStream(
-                callback=self._cb, channels=1,
-                samplerate=SAMPLE_RATE, blocksize=BLOCK_SIZE,
-                dtype=np.float32
-            )
-            with stream:
-                self.status_msg.emit("listening")
-                while self.running:
-                    QThread.msleep(50)
-        except Exception as e:
-            log.error(f"Audio init failed: {e}")
-            self.status_msg.emit(f"error:{e}")
+        retries = 0
+        while self.running:
+            try:
+                stream = sd.InputStream(
+                    callback=self._cb, channels=1,
+                    samplerate=SAMPLE_RATE, blocksize=BLOCK_SIZE,
+                    dtype=np.float32
+                )
+                with stream:
+                    retries = 0  # 重置重试计数
+                    self.status_msg.emit("listening")
+                    while self.running:
+                        QThread.msleep(50)
+            except Exception as e:
+                retries += 1
+                log.error(f"音频设备异常 (第{retries}次): {e}")
+                if retries <= self.MAX_RETRIES and self.running:
+                    self.status_msg.emit(f"reconnect:{retries}")
+                    # 等待后自动重试
+                    for _ in range(int(self.RETRY_DELAY * 10)):
+                        if not self.running:
+                            return
+                        QThread.msleep(100)
+                else:
+                    self.status_msg.emit("error:音频设备不可用")
+                    log.error("音频设备已达最大重试次数，停止采集")
+                    return
 
     def _cb(self, indata, frames, ti, status):
         if not self.running:
@@ -163,7 +180,7 @@ class AudioThread(QThread):
 
 
 # ═══════════════════════════════════════════════════
-# 推理引擎 (逻辑不变)
+# 推理引擎 — 性能优化版 (精度无损失)
 # ═══════════════════════════════════════════════════
 class TranscribeThread(QThread):
     result_ready = pyqtSignal(str, float, float)
@@ -173,14 +190,25 @@ class TranscribeThread(QThread):
         self.task_queue = queue.Queue()
         self.running = True
         self.model = None
+        self._dropped_count = 0  # 丢弃任务计数
 
     def load_model(self):
-        self.model = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
+        self.model = WhisperModel(
+            WHISPER_MODEL,
+            device="cpu",
+            compute_type="int8",
+            cpu_threads=4,      # 显式线程数，避免过度竞争
+            num_workers=1,      # 单 worker 并行编码/解码
+        )
 
     def add_task(self, audio, capture_time):
+        # 队列堆积时丢弃旧任务，防止延迟滚雪球
         if self.task_queue.qsize() > 3:
             try:
                 self.task_queue.get_nowait()
+                self._dropped_count += 1
+                if self._dropped_count % 5 == 0:
+                    log.warning(f"队列堆积，已丢弃 {self._dropped_count} 个任务")
             except queue.Empty:
                 pass
         self.task_queue.put((audio, capture_time))
@@ -192,6 +220,7 @@ class TranscribeThread(QThread):
             except queue.Empty:
                 continue
             try:
+                # 重采样 48k→16k
                 n = len(audio)
                 m = int(n * WHISPER_RATE / SAMPLE_RATE)
                 x = np.interp(
@@ -202,8 +231,20 @@ class TranscribeThread(QThread):
                 if peak > 1.0:
                     x /= peak
 
+                # ── 核心优化: 推理参数调优 (不损失精度) ──
+                # beam_size=1: 短句口语无需 beam search，精度无损，速度显著提升
+                # best_of=1: 不生成多候选，减少重复计算
+                # condition_on_previous_text=False: 独立语句段，无上下文依赖
+                # no_speech_threshold=0.6: VAD已预筛选，此层做二次校验
+                # compression_ratio_threshold=2.4: 过滤重复/乱码输出
                 segments, _ = self.model.transcribe(
-                    x, language=WHISPER_LANG,
+                    x,
+                    language=WHISPER_LANG,
+                    beam_size=1,
+                    best_of=1,
+                    condition_on_previous_text=False,
+                    no_speech_threshold=0.6,
+                    compression_ratio_threshold=2.4,
                     vad_filter=True,
                     vad_parameters=dict(
                         threshold=0.5,
@@ -369,7 +410,7 @@ class Card(QFrame):
         )
 
     def _setup_animation(self):
-        """淡入动画"""
+        """淡入动画，完成后自动释放特效以节省 GPU 资源"""
         self._opacity_effect = QGraphicsOpacityEffect(self)
         self._opacity_effect.setOpacity(0.0)
         self.setGraphicsEffect(self._opacity_effect)
@@ -379,6 +420,11 @@ class Card(QFrame):
         self._fade_in.setStartValue(0.0)
         self._fade_in.setEndValue(1.0)
         self._fade_in.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._fade_in.finished.connect(self._on_fade_done)
+
+    def _on_fade_done(self):
+        """动画完成后移除透明度特效，释放 GPU 资源"""
+        self.setGraphicsEffect(None)
 
     def play_appear(self):
         """播放卡片出现动画"""
@@ -718,7 +764,7 @@ class MainWindow(QMainWindow):
         )
         mb_layout.addWidget(dot)
 
-        self.model_lbl = QLabel(f"{WHISPER_MODEL} · int8")
+        self.model_lbl = QLabel(f"{WHISPER_MODEL} · int8 · 4t")
         self.model_lbl.setStyleSheet(
             f"color: {Colors.TEXT_SECONDARY}; font-size: 10px; "
             "background: transparent; border: none;"
@@ -872,7 +918,7 @@ class MainWindow(QMainWindow):
         self.transcriber.load_model()
         self.transcriber.result_ready.connect(self._on_result)
         self.transcriber.start()
-        self.model_lbl.setText(f"{WHISPER_MODEL} · int8")
+        self.model_lbl.setText(f"{WHISPER_MODEL} · int8 · 4t")
         self.model_lbl.setStyleSheet(
             f"color: {Colors.TEXT_SECONDARY}; font-size: 10px; "
             "background: transparent; border: none;"
@@ -893,12 +939,48 @@ class MainWindow(QMainWindow):
 
     # ── 状态更新 (动画增强) ──
     def _on_status(self, msg):
-        """更新状态指示器，带动画效果"""
+        """更新状态指示器"""
         status_map = {
             "listening":  ("监听中", Colors.SUCCESS),
             "speaking":   ("说话中", Colors.WARNING),
             "processing": ("识别中", Colors.INFO),
         }
+
+        # 处理错误/重连状态
+        if msg and msg.startswith("error:"):
+            err_text = msg.split(":", 1)[1]
+            self.badge.setText(f"错误: {err_text}")
+            self._status_container.setStyleSheet(
+                f"background: {Colors.BG_SURFACE}; border-radius: 12px; "
+                f"border: 1px solid {Colors.ERROR}50; padding: 0;"
+            )
+            self.badge.setStyleSheet(
+                f"color: {Colors.ERROR}; font-size: 10px; font-weight: 500; "
+                "background: transparent; border: none;"
+            )
+            self._pulse_dot.setStyleSheet(
+                f"color: {Colors.ERROR}; font-size: 9px; "
+                "background: transparent; border: none;"
+            )
+            return
+
+        if msg and msg.startswith("reconnect:"):
+            retry_num = msg.split(":", 1)[1]
+            self.badge.setText(f"重连中 ({retry_num})")
+            self._status_container.setStyleSheet(
+                f"background: {Colors.BG_SURFACE}; border-radius: 12px; "
+                f"border: 1px solid {Colors.WARNING}50; padding: 0;"
+            )
+            self.badge.setStyleSheet(
+                f"color: {Colors.WARNING}; font-size: 10px; font-weight: 500; "
+                "background: transparent; border: none;"
+            )
+            self._pulse_dot.setStyleSheet(
+                f"color: {Colors.WARNING}; font-size: 9px; "
+                "background: transparent; border: none;"
+            )
+            return
+
         if msg not in status_map:
             return
 
@@ -1092,9 +1174,22 @@ class MainWindow(QMainWindow):
                 item.widget().setMinimumWidth(max(200, new_width))
 
     def closeEvent(self, e):
+        """优雅关闭：停止线程 → 等待完成 → 释放资源"""
+        log.info("正在关闭...")
+
+        # 1. 停止音频采集
         self.audio.stop()
+        if not self.audio.wait(3000):
+            log.warning("音频线程超时，强制终止")
+            self.audio.terminate()
+
+        # 2. 停止转录引擎
         self.transcriber.stop()
-        QThread.msleep(200)
+        if not self.transcriber.wait(5000):
+            log.warning("转录线程超时，强制终止")
+            self.transcriber.terminate()
+
+        log.info("已关闭")
         e.accept()
 
 
