@@ -8,7 +8,7 @@ Write-Host "========================================" -ForegroundColor Cyan
 Write-Host ""
 
 try {
-    python mic_gui.py
+    & "C:\Users\fox\AppData\Local\Programs\Python\Python311\python.exe" mic_gui.py
 }
 catch {
     Write-Host "Error: $_" -ForegroundColor Red
