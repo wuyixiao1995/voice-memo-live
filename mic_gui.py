@@ -20,16 +20,15 @@ from datetime import datetime
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QVBoxLayout, QHBoxLayout,
     QScrollArea, QWidget, QLabel, QPushButton, QFrame, QTextEdit,
-    QMessageBox, QGraphicsOpacityEffect, QSizePolicy, QMenu,
+    QGraphicsOpacityEffect, QStackedWidget,
 )
 from PyQt6.QtCore import (
     Qt, QThread, pyqtSignal, QTimer, QEvent,
-    QPropertyAnimation, QEasingCurve, QPoint, QRect, QSize,
-    QParallelAnimationGroup, QSequentialAnimationGroup,
+    QPropertyAnimation, QEasingCurve, QRectF,
 )
 from PyQt6.QtGui import (
-    QFont, QKeySequence, QShortcut, QColor, QFontMetrics,
-    QAction, QPalette, QLinearGradient, QBrush,
+    QKeySequence, QShortcut, QColor, QFontMetrics,
+    QPalette, QPainter, QPen, QPainterPath,
 )
 
 # ── 日志 ──
@@ -93,11 +92,8 @@ class Colors:
     GRADIENT_BLUE_START = "#89b4fa"
     GRADIENT_BLUE_END   = "#74c7ec"
 
-# ── 简繁转换 (SenseVoice 原生输出简体中文，保留后处理以防万一) ──
-
-
 # ═══════════════════════════════════════════════════
-# 音频采集 — 稳定性增强版
+# 音频采集
 # ═══════════════════════════════════════════════════
 class AudioThread(QThread):
     audio_ready = pyqtSignal(np.ndarray, float, float)
@@ -593,7 +589,7 @@ class EmptyState(QWidget):
 
         # 快捷键提示
         shortcuts = QLabel(
-            "单击卡片 = 复制文字  ·  双击卡片 = 编辑  ·  Ctrl+L = 清空"
+            "单击卡片 = 复制文字  ·  双击卡片 = 编辑  ·  Ctrl+L = 直接清空"
         )
         shortcuts.setAlignment(Qt.AlignmentFlag.AlignCenter)
         shortcuts.setStyleSheet(
@@ -603,21 +599,70 @@ class EmptyState(QWidget):
 
 
 # ═══════════════════════════════════════════════════
-# 脉冲动画辅助类
+# 麦克风图标 — 自定义绘制
 # ═══════════════════════════════════════════════════
-class PulseAnimation(QPropertyAnimation):
-    """无限循环的脉冲动画"""
-    def __init__(self, target, prop, min_val, max_val, duration=1200):
-        super().__init__(target, prop)
-        self.setDuration(duration)
-        self.setStartValue(min_val)
-        self.setEndValue(max_val)
-        self.setEasingCurve(QEasingCurve.Type.InOutSine)
-        self.setLoopCount(-1)  # 无限循环
+class MicrophoneIcon(QWidget):
+    """使用 QPainter 绘制的精致麦克风图标"""
+
+    def __init__(self, parent=None, size=18, color=None):
+        super().__init__(parent)
+        self._color = QColor(color or Colors.ACCENT_BLUE)
+        self.setFixedSize(size + 8, size + 10)
+        self._sz = size
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        s = self._sz
+        cx = self.width() / 2.0
+        top = 1.0
+
+        # ── 麦克风胶囊（圆角矩形） ──
+        cap_w = s * 0.48
+        cap_h = s * 0.58
+        cap_x = cx - cap_w / 2.0
+
+        pen = QPen(self._color, max(1.2, s * 0.08))
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(self._color.lighter(140))
+
+        cap_rect = QRectF(cap_x, top, cap_w, cap_h)
+        p.drawRoundedRect(cap_rect, cap_w / 2.0, cap_w / 2.0)
+
+        # ── 麦克风握柄（梯形） ──
+        body_top_y = top + cap_h
+        body_h = s * 0.26
+        body_bottom_y = body_top_y + body_h
+        body_w_top = cap_w * 0.58
+        body_w_bottom = cap_w * 0.28
+
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(self._color)
+
+        body_path = QPainterPath()
+        body_path.moveTo(cx - body_w_top / 2.0, body_top_y)
+        body_path.lineTo(cx + body_w_top / 2.0, body_top_y)
+        body_path.lineTo(cx + body_w_bottom / 2.0, body_bottom_y)
+        body_path.lineTo(cx - body_w_bottom / 2.0, body_bottom_y)
+        body_path.closeSubpath()
+        p.drawPath(body_path)
+
+        # ── 底座弧线 ──
+        base_y = body_bottom_y + 1.5
+        base_w = s * 0.58
+
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        base_rect = QRectF(cx - base_w / 2.0, base_y - s * 0.06, base_w, s * 0.16)
+        p.drawArc(base_rect, 0, 180 * 16)
+
+        p.end()
 
 
 # ═══════════════════════════════════════════════════
-# 主窗口 - 全面重设计
+# 主窗口
 # ═══════════════════════════════════════════════════
 class MainWindow(QMainWindow):
     def __init__(self):
@@ -627,6 +672,8 @@ class MainWindow(QMainWindow):
         self.resize(520, 680)
         self.card_count = 0
         self.last_ts = 0
+        self._pinned = True
+        self._opacity = 0.6
         self._setup_ui()
         self._setup_shortcuts()
         self._setup_model()
@@ -634,7 +681,7 @@ class MainWindow(QMainWindow):
 
     # ── UI 构建 ──
     def _setup_ui(self):
-        """构建精致的深色主题界面"""
+        """构建精致的深色主题界面 — v5 布局：历史在上，最新居中"""
         # 全局基础样式
         self.setStyleSheet(
             f"QMainWindow {{ background: {Colors.BG_DEEP}; }}"
@@ -663,27 +710,20 @@ class MainWindow(QMainWindow):
         sep.setStyleSheet(f"background: {Colors.BORDER}; border: none; margin: 0 12px;")
         out.addWidget(sep)
 
-        # ══ 内容区 (scroll + empty state 叠放) ══
-        self._stack = QVBoxLayout()
-        self._stack.setContentsMargins(0, 0, 0, 0)
-        self._stack.setSpacing(0)
-
-        # 空状态
-        self.empty_state = EmptyState()
-        self._stack.addWidget(self.empty_state)
-
-        # 滚动卡片区 (初始隐藏)
-        self._build_card_area()
-        self.scroll.hide()
-        self._stack.addWidget(self.scroll)
-
-        out.addLayout(self._stack, stretch=1)
+        # ══ 历史记录滚动区（上方，占满全部空间） ══
+        self._build_history_area()
+        out.addWidget(self._history_stack, stretch=1)
 
         # ══ 底栏 ══
         self._build_bottombar(out)
 
+        # ── 默认置顶 + 默认透明度 60% ──
+        self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
+        self.setWindowOpacity(self._opacity)
+        self._opacity_lbl.setText("60%")
+
     def _build_topbar(self, parent_layout):
-        """构建精致的顶部导航栏"""
+        """构建精致的顶部导航栏 — v5：麦克风Logo + 置顶开关 + 直接清空"""
         bar = QFrame()
         bar.setFixedHeight(48)
         bar.setStyleSheet(
@@ -695,31 +735,100 @@ class MainWindow(QMainWindow):
             f"}}"
         )
         layout = QHBoxLayout(bar)
-        layout.setContentsMargins(16, 0, 12, 0)
-        layout.setSpacing(10)
+        layout.setContentsMargins(10, 0, 12, 0)
+        layout.setSpacing(8)
 
-        # Logo / 标题
-        logo_area = QHBoxLayout()
-        logo_area.setSpacing(8)
+        # ── 置顶开关按钮 ──
+        self._pin_btn = QPushButton("📌")
+        self._pin_btn.setFixedSize(28, 28)
+        self._pin_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._pin_btn.setToolTip("切换窗口置顶（保持在所有窗口最前面）")
+        self._pin_btn.setCheckable(True)
+        self._pin_btn.setChecked(False)
+        self._pin_btn.setStyleSheet(
+            f"QPushButton {{ "
+            f"  color: {Colors.TEXT_MUTED}; "
+            f"  background: transparent; "
+            f"  border: 1px solid {Colors.BORDER}; "
+            f"  border-radius: 6px; "
+            f"  font-size: 14px; "
+            f"  padding: 0; "
+            f"}}"
+            f"QPushButton:hover {{ "
+            f"  color: {Colors.TEXT_PRIMARY}; "
+            f"  background: {Colors.BG_HOVER}; "
+            f"  border-color: {Colors.BORDER_HOVER}; "
+            f"}}"
+            f"QPushButton:checked {{ "
+            f"  color: {Colors.BG_DEEP}; "
+            f"  background: {Colors.ACCENT_BLUE}; "
+            f"  border-color: {Colors.ACCENT_BLUE}; "
+            f"}}"
+        )
+        self._pin_btn.clicked.connect(self._toggle_pin)
+        layout.addWidget(self._pin_btn)
 
-        # 小图标
-        icon_lbl = QLabel("◈")
-        icon_lbl.setStyleSheet(
-            f"color: {Colors.ACCENT_BLUE}; font-size: 16px; "
+        # ── 透明度控制 ──
+        self._opacity_minus = QPushButton("−")
+        self._opacity_minus.setFixedSize(22, 22)
+        self._opacity_minus.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._opacity_minus.setToolTip("降低透明度（更透明）")
+        self._opacity_minus.setStyleSheet(
+            f"QPushButton {{"
+            f"  color: {Colors.TEXT_SECONDARY}; background: transparent;"
+            f"  border: 1px solid {Colors.BORDER}; border-radius: 4px;"
+            f"  font-size: 13px; font-weight: 700; padding: 0;"
+            f"}}"
+            f"QPushButton:hover {{"
+            f"  color: {Colors.TEXT_PRIMARY}; background: {Colors.BG_HOVER};"
+            f"  border-color: {Colors.BORDER_HOVER};"
+            f"}}"
+        )
+        self._opacity_minus.clicked.connect(lambda: self._change_opacity(-0.1))
+        layout.addWidget(self._opacity_minus)
+
+        self._opacity_lbl = QLabel("100%")
+        self._opacity_lbl.setFixedWidth(30)
+        self._opacity_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._opacity_lbl.setStyleSheet(
+            f"color: {Colors.TEXT_SECONDARY}; font-size: 9px; font-weight: 500;"
             "background: transparent; border: none;"
         )
-        logo_area.addWidget(icon_lbl)
+        layout.addWidget(self._opacity_lbl)
 
+        self._opacity_plus = QPushButton("+")
+        self._opacity_plus.setFixedSize(22, 22)
+        self._opacity_plus.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._opacity_plus.setToolTip("增加透明度（更不透明）")
+        self._opacity_plus.setStyleSheet(
+            f"QPushButton {{"
+            f"  color: {Colors.TEXT_SECONDARY}; background: transparent;"
+            f"  border: 1px solid {Colors.BORDER}; border-radius: 4px;"
+            f"  font-size: 13px; font-weight: 700; padding: 0;"
+            f"}}"
+            f"QPushButton:hover {{"
+            f"  color: {Colors.TEXT_PRIMARY}; background: {Colors.BG_HOVER};"
+            f"  border-color: {Colors.BORDER_HOVER};"
+            f"}}"
+        )
+        self._opacity_plus.clicked.connect(lambda: self._change_opacity(+0.1))
+        layout.addWidget(self._opacity_plus)
+
+        # ── 麦克风 Logo ──
+        self._mic_icon = MicrophoneIcon(size=18, color=Colors.ACCENT_BLUE)
+        layout.addWidget(self._mic_icon)
+
+        # ── 标题 ──
         title = QLabel("实时转写")
         title.setStyleSheet(
             f"color: {Colors.TEXT_PRIMARY}; font-size: 15px; font-weight: 700; "
             "background: transparent; border: none; letter-spacing: 1px;"
         )
-        logo_area.addWidget(title)
+        layout.addWidget(title)
 
-        layout.addLayout(logo_area)
+        layout.addStretch()
 
-        # 状态指示器
+        # ── 状态指示器 ──
         self._status_container = QFrame()
         self._status_container.setStyleSheet(
             f"background: {Colors.BG_SURFACE}; border-radius: 12px; "
@@ -745,36 +854,10 @@ class MainWindow(QMainWindow):
         status_layout.addWidget(self.badge)
 
         layout.addWidget(self._status_container)
-        layout.addStretch()
 
-        # 模型标签
-        model_badge = QFrame()
-        model_badge.setStyleSheet(
-            f"background: {Colors.BG_ACTIVE}; border-radius: 4px; "
-            f"border: 1px solid {Colors.BORDER};"
-        )
-        mb_layout = QHBoxLayout(model_badge)
-        mb_layout.setContentsMargins(8, 1, 8, 1)
-        mb_layout.setSpacing(4)
+        layout.addSpacing(8)
 
-        dot = QLabel("◆")
-        dot.setStyleSheet(
-            f"color: {Colors.ACCENT_MAUVE}; font-size: 7px; "
-            "background: transparent; border: none;"
-        )
-        mb_layout.addWidget(dot)
-
-        self.model_lbl = QLabel("SenseVoice · Q8")
-        self.model_lbl.setStyleSheet(
-            f"color: {Colors.TEXT_SECONDARY}; font-size: 10px; "
-            "background: transparent; border: none;"
-        )
-        mb_layout.addWidget(self.model_lbl)
-        layout.addWidget(model_badge)
-
-        layout.addSpacing(6)
-
-        # 导出按钮
+        # ── 导出按钮 ──
         self._export_btn = QPushButton("导出")
         self._export_btn.setFixedHeight(24)
         self._export_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -796,7 +879,7 @@ class MainWindow(QMainWindow):
         self._export_btn.clicked.connect(self._export_all)
         layout.addWidget(self._export_btn)
 
-        # 清空按钮
+        # ── 清空按钮（直接清空，无需确认） ──
         self._clear_btn = QPushButton("清空")
         self._clear_btn.setFixedHeight(24)
         self._clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -816,17 +899,27 @@ class MainWindow(QMainWindow):
             f"  border-color: {Colors.ERROR}50; "
             f"}}"
         )
-        self._clear_btn.clicked.connect(self._confirm_clear)
+        self._clear_btn.clicked.connect(self._clear)
         layout.addWidget(self._clear_btn)
 
         parent_layout.addWidget(bar)
 
-    def _build_card_area(self):
-        """构建可滚动的卡片列表区域"""
-        self.scroll = QScrollArea()
-        self.scroll.setWidgetResizable(True)
-        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.scroll.setStyleSheet(
+    def _build_history_area(self):
+        """构建历史记录滚动区域（上方），含空状态叠加"""
+        self._history_stack = QStackedWidget()
+        self._history_stack.setStyleSheet(
+            f"QStackedWidget {{ background: {Colors.BG_DEEP}; }}"
+        )
+
+        # 页面 0：空状态
+        self.empty_state = EmptyState()
+        self._history_stack.addWidget(self.empty_state)
+
+        # 页面 1：滚动卡片区
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setStyleSheet(
             f"QScrollArea {{ border: none; background: {Colors.BG_DEEP}; }}"
             f"QScrollBar:vertical {{ "
             f"  background: {Colors.BG_DEEP}; width: 6px; margin: 4px 2px; "
@@ -858,7 +951,11 @@ class MainWindow(QMainWindow):
         self.cards.setSpacing(6)
         self.cards.addStretch()
 
-        self.scroll.setWidget(self.cards_w)
+        scroll.setWidget(self.cards_w)
+        self._history_stack.addWidget(scroll)
+
+        # 初始显示空状态
+        self._history_stack.setCurrentIndex(0)
 
     def _build_bottombar(self, parent_layout):
         """构建底部状态栏"""
@@ -893,17 +990,13 @@ class MainWindow(QMainWindow):
 
     def _setup_shortcuts(self):
         """全局键盘快捷键"""
-        # Ctrl+L: 清空
+        # Ctrl+L: 清空（直接清空，无需确认）
         sc_clear = QShortcut(QKeySequence("Ctrl+L"), self)
-        sc_clear.activated.connect(self._confirm_clear)
+        sc_clear.activated.connect(self._clear)
 
         # Ctrl+Shift+C: 导出全部
         sc_export = QShortcut(QKeySequence("Ctrl+Shift+C"), self)
         sc_export.activated.connect(self._export_all)
-
-        # Ctrl+F: 聚焦搜索 (预留)
-        # sc_search = QShortcut(QKeySequence("Ctrl+F"), self)
-        # sc_search.activated.connect(self._focus_search)
 
     # ── 模型加载 ──
     def _setup_model(self):
@@ -1000,38 +1093,34 @@ class MainWindow(QMainWindow):
         gap = ts - self.last_ts
 
         if gap < SEGMENT_GAP and self.card_count > 0:
-            # 追加到上一张卡片
-            item = self.cards.itemAt(self.card_count - 1)
+            # 5秒内连续说话 → 追加到最顶部那张卡片
+            item = self.cards.itemAt(0)
             if item and item.widget():
                 card = item.widget()
                 card.text = card.text + " " + text
                 card.text_widget.setText(card.text)
                 card.meta_lbl.setText(f"延迟 {latency:.1f}s")
         else:
-            # 新建卡片
+            # 创建新卡片，插入到最顶部（最新优先）
             self.card_count += 1
             card = Card(text, self.card_count, latency)
-
-            # 连接删除信号
             card.delete_requested.connect(self._delete_card)
-
-            # 插入卡片 (在 stretch 之前)
-            self.cards.insertWidget(self.cards.count() - 1, card)
-
-            # 播放淡入动画
+            self.cards.insertWidget(0, card)
             card.play_appear()
+            # 重新编号：最新=#1 在最上面
+            self._renumber_cards()
 
-            # 隐藏空状态，显示卡片区
-            self.empty_state.hide()
-            self.scroll.show()
+            # 显示卡片区（隐藏空状态）
+            if self.card_count == 1:
+                self._history_stack.setCurrentIndex(1)
 
         self.last_ts = ts
 
         # 恢复监听状态
         self._on_status("listening")
 
-        # 自动滚到底部
-        QTimer.singleShot(50, self._scroll_to_bottom)
+        # 滚动到顶部（最新内容在最上面）
+        QTimer.singleShot(50, self._scroll_history_to_top)
 
         # 更新底栏计数
         self._update_card_count()
@@ -1050,9 +1139,7 @@ class MainWindow(QMainWindow):
 
         # 如果全部删完，显示空状态
         if self.card_count == 0:
-            self.last_ts = 0
-            self.empty_state.show()
-            self.scroll.hide()
+            self._history_stack.setCurrentIndex(0)
 
         self._update_card_count()
         log.info("删除卡片")
@@ -1074,10 +1161,12 @@ class MainWindow(QMainWindow):
         else:
             self._card_count_lbl.setText("")
 
-    def _scroll_to_bottom(self):
-        """滚动到最底部"""
-        sb = self.scroll.verticalScrollBar()
-        sb.setValue(sb.maximum())
+    def _scroll_history_to_top(self):
+        """滚动历史区到最顶部（最新卡片在最上面）"""
+        scroll = self._history_stack.widget(1)  # index 1 = scroll area
+        if isinstance(scroll, QScrollArea):
+            sb = scroll.verticalScrollBar()
+            sb.setValue(0)
 
     # ── 导出全部 ──
     def _export_all(self):
@@ -1126,19 +1215,27 @@ class MainWindow(QMainWindow):
             ),
         ))
 
-    # ── 清空 (带确认) ──
-    def _confirm_clear(self):
-        if self.card_count == 0:
-            return
-        reply = QMessageBox.question(
-            self, "确认清空",
-            f"确定要清空全部 {self.card_count} 条记录吗？\n\n"
-            "建议先「导出」保存文字内容。",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if reply == QMessageBox.StandardButton.Yes:
-            self._clear()
+    # ── 透明度调节 ──
+    def _change_opacity(self, delta):
+        """调整窗口透明度，范围 0.2 ~ 1.0"""
+        self._opacity = max(0.2, min(1.0, self._opacity + delta))
+        self.setWindowOpacity(self._opacity)
+        pct = int(self._opacity * 100)
+        self._opacity_lbl.setText(f"{pct}%")
+        log.info(f"透明度: {pct}%")
+
+    # ── 窗口置顶切换 ──
+    def _toggle_pin(self):
+        """切换窗口置顶状态"""
+        self._pinned = not self._pinned
+        if self._pinned:
+            self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
+            self._pin_btn.setChecked(True)
+        else:
+            self.setWindowFlags(self.windowFlags() & ~Qt.WindowType.WindowStaysOnTopHint)
+            self._pin_btn.setChecked(False)
+        self.show()  # 重新显示以应用窗口标志变更
+        log.info(f"窗口置顶: {'ON' if self._pinned else 'OFF'}")
 
     def _clear(self):
         """清空所有卡片"""
@@ -1151,10 +1248,9 @@ class MainWindow(QMainWindow):
         self.card_count = 0
         self.last_ts = 0
         self.cards.setAlignment(Qt.AlignmentFlag.AlignTop)
-        self.empty_state.show()
-        self.scroll.hide()
+        self._history_stack.setCurrentIndex(0)
         self._card_count_lbl.setText("")
-        log.info("清空卡片")
+        log.info("清空全部记录")
 
     # ── 窗口事件 ──
     def resizeEvent(self, event):
