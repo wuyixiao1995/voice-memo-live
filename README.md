@@ -1,8 +1,23 @@
-# 实时语音转写 · SenseVoice GGUF
+# 实时语音转写 · SenseVoice / Qwen3-ASR
 
-> 说完即显 · 单击复制 · 双击编辑 · CPU 极速推理
+> 秒开启动 · 说完即显 · 单击复制 · 双击编辑 · 录制开关 · CPU 极速推理
 
 桌面端实时语音转写工具。对着麦克风说话，停顿 0.3 秒自动转成文字。**254MB 模型，纯 CPU 推理，说完 ~0.6 秒出结果**。
+
+> **v6**: 窗口秒开（模型后台加载）+ 顶栏一键录制开关 (Ctrl+R) + 动态均衡器状态动画
+
+## 双引擎
+
+默认引擎为 SenseVoice-Small Q8（快、延迟低）。另内置 Qwen3-ASR-0.6B Q4_K 本地引擎，识别更稳，但每句耗时约 1-2 秒。
+
+- 双击 `run.bat`：SenseVoice（原版行为）
+- 双击 `run_qwen3.bat`：Qwen3-ASR-0.6B（本地常驻，无需联网）
+
+两者共用同一套 UI 和快捷键。切换通过环境变量 `VOICE_MEMO_ENGINE=qwen3` 完成，默认不设即 SenseVoice。
+
+Qwen3 引擎是 CrispASR 编译的 Windows x64 二进制（CPU/AVX2），模型与引擎放在 `qwen3-asr/`。`qwen3_core.py` 启动 `crispasr --server`（本机 8121 端口），模型只加载一次，逐段通过本机 HTTP 转写。启动日志在 `%TEMP%\vml_qwen3_server.log`。
+
+完整打包版见 GitHub Releases：`voice-memo-live-qwen3-win64.zip`，解压后装好 Python 依赖即可双击 `run_qwen3.bat`。
 
 ## 实测性能
 
@@ -18,13 +33,15 @@
 ## 功能
 
 - 🎙️ **自动连麦** — 启动即监听，Energy VAD 智能语音检测
+- ⏺️ **录制开关** — 顶栏 ● 录制中 / ○ 已暂停 一键切换，快捷键 Ctrl+R
+- ⚡ **秒开启动** — 模型后台线程加载，窗口立即显示，状态栏显示加载进度
 - ⚡ **极速推理** — SenseVoice GGUF 引擎，比 Whisper small 快 5.4 倍
 - 📋 **单击复制** — 点卡片自动复制到剪贴板
 - ✏️ **双击编辑** — 原地修改识别文本，失焦自动保存
 - 🕐 **时间戳** — 每条记录显示识别时间
 - 📤 **一键导出** — Ctrl+Shift+C 复制全部文本（带时间戳）
-- ⌨️ **键盘快捷键** — Ctrl+L 清空（带确认）
-- 🎨 **精致深色 UI** — Catppuccin Mocha 主题，PyQt6 Fusion 渲染
+- ⌨️ **键盘快捷键** — Ctrl+L 清空 · Ctrl+Shift+C 导出 · Ctrl+R 录制开关
+- 🎨 **精致深色 UI** — Catppuccin Mocha 主题，动态均衡器动画，PyQt6 Fusion 渲染
 - 🔄 **音频断线恢复** — 蓝牙/USB 设备插拔自动重连
 
 ## 架构
@@ -85,6 +102,10 @@ python mic_gui.py
 ```
 voice-memo-live/
 ├── mic_gui.py          # 主程序 (AudioThread + TranscribeThread + Card + MainWindow)
+├── funasr_core.py      # SenseVoice 引擎封装
+├── qwen3_core.py       # Qwen3-ASR 引擎封装 (本地常驻服务)
+├── qwen3-asr/          # CrispASR 引擎 + Qwen3-ASR-0.6B 模型 (Release 包内)
+├── run_qwen3.bat       # Windows 双击启动 Qwen3 引擎
 ├── funasr/             # SenseVoice 二进制 + 模型 (需手动下载)
 │   ├── llama-funasr-sensevoice.exe
 │   ├── sensevoice-small-q8.gguf
@@ -101,8 +122,9 @@ voice-memo-live/
 |--------|------|
 | 单击卡片 | 复制文字 |
 | 双击卡片 | 编辑文字 |
-| `Ctrl+L` | 清空全部（带确认） |
+| `Ctrl+L` | 清空全部 |
 | `Ctrl+Shift+C` | 导出全部文字 |
+| `Ctrl+R` | 录制开关（开始/暂停） |
 
 ## License
 

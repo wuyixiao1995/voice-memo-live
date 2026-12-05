@@ -6,4 +6,9 @@ funasr/*.exe
 funasr/*.zip
 funasr/*.gguf
 funasr/test_*.wav
+qwen3-asr/
+release_stage/
+*.bak*
+voice-memo-live.exe
+test_qwen3_core.py
 
